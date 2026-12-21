@@ -111,6 +111,12 @@ impl TCPLoggerStream {
     ///
     /// # Frame Format
     /// Each frame is 18 bytes header + (num_channels * 4) bytes of f32 data.
+    ///
+    /// # Errors
+    /// A stalled read is [`NanonisError::Timeout`], any other read failure
+    /// [`NanonisError::Io`]. Either can strike in the middle of a frame, and
+    /// the stream does not resynchronize: after an error, open a new
+    /// `TCPLoggerStream` instead of reading on.
     pub fn read_frame(&mut self) -> Result<SignalFrame, NanonisError> {
         loop {
             let frame = self.read_frame_raw()?;
