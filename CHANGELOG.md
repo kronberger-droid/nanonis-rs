@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `SignalIndex` converts from `usize` with `TryFrom` instead
+  of `From`. The old conversion truncated to `u8`, so an index of 300
+  silently became 44; it now fails for anything beyond 127. Construction
+  from `u8` is unchanged.
+- `Cargo.toml` declares `rust-version = "1.85"`, the minimum for the 2024
+  edition.
+
 ### Fixed
 
 - A response header naming a different command now poisons the connection,
