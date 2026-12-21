@@ -36,8 +36,19 @@ fn parse_scan_props(body: &[u8]) -> Result<ScanProps, NanonisError> {
         }
     };
 
-    // The error trailer sits immediately after the data we consumed.
-    Protocol::parse_error_info(body, data_end)?;
+    // The error trailer sits immediately after the data we consumed. After
+    // the fallback that is a guess: a firmware between the two layouts
+    // leaves data fields there, and reading them as a status would raise a
+    // spurious `Server` error. So the trailer is only trusted when it
+    // accounts for the rest of the body.
+    if full || Protocol::error_info_ends_body(body, data_end) {
+        Protocol::parse_error_info(body, data_end)?;
+    } else {
+        log::debug!(
+            "Scan.PropsGet: {} bytes after the core fields are not an error trailer, skipping the status check",
+            body.len().saturating_sub(data_end)
+        );
+    }
 
     let continuous_scan = result[0].as_u32()? == 1;
     let bouncy_scan = result[1].as_u32()? == 1;
@@ -824,6 +835,42 @@ mod tests {
         assert_eq!(props.comment, "hello");
         assert!(props.modules_names.is_empty());
         assert!(props.parameters.is_empty());
+    }
+
+    /// Core layout with a real trailer: a status without a description is an
+    /// error, as everywhere else.
+    #[test]
+    fn parse_scan_props_core_layout_reports_bare_status() {
+        let mut body = Vec::new();
+        u32be(1, &mut body);
+        u32be(0, &mut body);
+        u32be(2, &mut body);
+        sized_str("scan", &mut body);
+        sized_str("hello", &mut body);
+        i32be(7, &mut body); // error status
+        i32be(0, &mut body); // no description
+
+        let err = parse_scan_props(&body).unwrap_err();
+        assert_eq!(err.error_code(), Some(7), "got {err:?}");
+    }
+
+    /// A firmware between the two layouts: extra fields follow the comment,
+    /// too few for the full layout. Their bytes are not a trailer and must
+    /// not be read as an error status.
+    #[test]
+    fn parse_scan_props_core_layout_ignores_leftover_fields() {
+        let mut body = Vec::new();
+        u32be(1, &mut body);
+        u32be(0, &mut body);
+        u32be(2, &mut body);
+        sized_str("scan", &mut body);
+        sized_str("hello", &mut body);
+        i32be(3, &mut body); // a field the core layout does not know
+        ok_trailer(&mut body);
+
+        let props = parse_scan_props(&body).expect("leftover fields are not an error");
+        assert_eq!(props.comment, "hello");
+        assert!(props.modules_names.is_empty());
     }
 
     /// Newer firmware: full documented layout, with empty modules/params arrays.
