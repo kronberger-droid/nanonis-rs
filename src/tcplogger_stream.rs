@@ -131,7 +131,7 @@ impl TCPLoggerStream {
 
     /// Read a single raw frame from the stream without filtering.
     ///
-    /// Unlike [`read_frame`], this returns every frame including the
+    /// Unlike [`read_frame`](Self::read_frame), this returns every frame including the
     /// counter-0 metadata frame. Use this only if you need to inspect
     /// the signal index metadata.
     pub fn read_frame_raw(&mut self) -> Result<SignalFrame, NanonisError> {
