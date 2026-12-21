@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reply. Later commands are refused until `reconnect()`.
 - A nonzero error status with an empty or whitespace-only description is
   now `NanonisError::Server` with a placeholder message. It used to read as
-  success.
+  success. `scan_props_get` applies this after its fallback to the core
+  layout only when the trailer accounts for the rest of the reply, so
+  fields of a firmware between the two layouts are not read as a status.
 - `osci2t_ch_set`/`osci2t_ch_get` send `Osci2T.ChsSet`/`Osci2T.ChsGet`, and
   `z_spectr_retract_second_set`/`z_spectr_retract_second_get` send
   `ZSpectr.Retract2ndSet`/`ZSpectr.Retract2ndGet`, the names in the spec.

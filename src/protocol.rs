@@ -105,6 +105,29 @@ impl Protocol {
         Ok(())
     }
 
+    /// Whether an error trailer starting at `cursor` accounts for exactly the
+    /// rest of `body`: 8 bytes of status and description size, then a
+    /// description of that size and nothing after it.
+    ///
+    /// A caller that had to guess where the data ends (a reply layout that
+    /// differs between firmware versions) uses this to tell the trailer from
+    /// leftover data fields before trusting its status.
+    pub(crate) fn error_info_ends_body(body: &[u8], cursor: usize) -> bool {
+        let Some(section) = body.get(cursor..) else {
+            return false;
+        };
+        let Some(size_bytes) = section.get(4..ERROR_INFO_SIZE) else {
+            return false;
+        };
+        let Ok(size_bytes) = <[u8; 4]>::try_from(size_bytes) else {
+            return false;
+        };
+        usize::try_from(i32::from_be_bytes(size_bytes))
+            .ok()
+            .and_then(|size| size.checked_add(ERROR_INFO_SIZE))
+            .is_some_and(|trailer_len| trailer_len == section.len())
+    }
+
     /// Helper for reading exact byte counts with better error messages
     pub fn read_exact_bytes<const N: usize>(
         reader: &mut dyn Read,
