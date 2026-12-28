@@ -202,6 +202,14 @@ impl TryFrom<&str> for SweepMode {
     type Error = crate::error::NanonisError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl std::str::FromStr for SweepMode {
+    type Err = crate::error::NanonisError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.to_lowercase().as_str() {
             "linear" => Ok(SweepMode::Linear),
             "mls" => Ok(SweepMode::MLS),
