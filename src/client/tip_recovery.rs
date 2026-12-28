@@ -254,9 +254,15 @@ impl NanonisClient {
         timeout: Duration,
     ) -> Result<(), NanonisError> {
         let wait_flag = if wait_until_finished { 1u32 } else { 0u32 };
+        let wait = if wait_until_finished {
+            timeout
+        } else {
+            Duration::ZERO
+        };
         let timeout = timeout.as_millis().min(u32::MAX as u128) as i32;
 
-        self.quick_send(
+        self.quick_send_waiting(
+            wait,
             "TipShaper.Start",
             vec![NanonisValue::U32(wait_flag), NanonisValue::I32(timeout)],
             vec!["I", "i"],

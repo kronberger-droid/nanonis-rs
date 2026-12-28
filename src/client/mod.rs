@@ -211,10 +211,7 @@ impl NanonisClientBuilder {
                 warn!("Failed to connect to {address}: {e}");
                 NanonisError::from_io(e, format!("Failed to connect to {address}"))
             })?;
-
-        // Set socket timeouts
-        stream.set_read_timeout(Some(self.config.read_timeout))?;
-        stream.set_write_timeout(Some(self.config.write_timeout))?;
+        configure_stream(&stream, &self.config)?;
 
         debug!("Successfully connected to Nanonis");
 
@@ -228,6 +225,15 @@ impl NanonisClientBuilder {
             poisoned: false,
         })
     }
+}
+
+/// Apply the timeouts, and send small requests right away instead of
+/// letting the kernel collect them.
+fn configure_stream(stream: &TcpStream, config: &ConnectionConfig) -> Result<(), NanonisError> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(config.read_timeout))?;
+    stream.set_write_timeout(Some(config.write_timeout))?;
+    Ok(())
 }
 
 /// High-level client for communicating with Nanonis SPM systems via TCP.
@@ -418,8 +424,7 @@ impl NanonisClient {
                 )
             })?;
 
-        stream.set_read_timeout(Some(self.config.read_timeout))?;
-        stream.set_write_timeout(Some(self.config.write_timeout))?;
+        configure_stream(&stream, &self.config)?;
 
         self.stream = stream;
         self.poisoned = false;
@@ -523,78 +528,64 @@ impl NanonisClient {
             debug!("Body bytes: {:02x?}", body);
         }
 
-        // Send command
-        // Any I/O failure from here on poisons the connection, because the
-        // stream may be left in a partially-written or partially-read state.
-        debug!("Sending header ({} bytes)...", header.len());
-        self.stream.write_all(&header).map_err(|e| {
-            debug!("Failed to write header: {}", e);
+        // Header and body go out in one write, so that Nagle's algorithm
+        // never holds the body back until the header is acknowledged.
+        let mut request = header;
+        request.extend_from_slice(&body);
+
+        let response = self.exchange(command, &request);
+        if let Err(e) = &response {
+            debug!("Exchange failed, poisoning the connection: {}", e);
             self.poisoned = true;
-            NanonisError::from_io(e, "Writing command header")
-        })?;
-
-        if !body.is_empty() {
-            debug!("Sending body ({} bytes)...", body.len());
-            self.stream.write_all(&body).map_err(|e| {
-                debug!("Failed to write body: {}", e);
-                self.poisoned = true;
-                NanonisError::from_io(e, "Writing command body")
-            })?;
         }
+        response
+    }
 
-        debug!("Command data sent successfully");
+    /// Send a command whose reply the server holds back for up to `wait`.
+    ///
+    /// The read timeout is extended by `wait` for this one command. With the
+    /// configured timeout alone, a wait longer than it would fail on the
+    /// client side and poison the connection while the server is still
+    /// doing what it was asked to.
+    pub(crate) fn quick_send_waiting(
+        &mut self,
+        wait: Duration,
+        command: &str,
+        args: Vec<NanonisValue>,
+        argument_types: Vec<&str>,
+        return_types: Vec<&str>,
+    ) -> Result<Vec<NanonisValue>, NanonisError> {
+        let read_timeout = self.config.read_timeout;
+        self.stream
+            .set_read_timeout(Some(read_timeout.saturating_add(wait)))?;
+        let result = self.quick_send(command, args, argument_types, return_types);
+        let restored = self.stream.set_read_timeout(Some(read_timeout));
 
-        // Read response header with improved error handling
+        let values = result?;
+        restored?;
+        Ok(values)
+    }
+
+    /// Write a request and read the reply to it.
+    ///
+    /// Any failure in here leaves the stream partially written, partially
+    /// read or out of step, so the caller poisons the connection on `Err`.
+    fn exchange(&mut self, command: &str, request: &[u8]) -> Result<Vec<u8>, NanonisError> {
+        debug!("Sending request ({} bytes)...", request.len());
+        self.stream
+            .write_all(request)
+            .map_err(|e| NanonisError::from_io(e, "Writing command"))?;
+
         debug!("Reading response header ({} bytes)...", HEADER_SIZE);
-        let response_header =
-            Protocol::read_exact_bytes::<HEADER_SIZE>(&mut self.stream).map_err(|e| {
-                debug!("Failed to read response header: {}", e);
-                self.poisoned = true;
-                e
-            })?;
-
+        let response_header = Protocol::read_exact_bytes::<HEADER_SIZE>(&mut self.stream)?;
         debug!("Response header received: {:02x?}", response_header);
-        debug!(
-            "Response command: {:?}",
-            String::from_utf8_lossy(&response_header[0..32]).trim_end_matches('\0')
-        );
 
-        // Validate and get body size. A response for a different command
-        // means the stream is out of step, and its body size cannot be
-        // trusted to drain it, so poison the connection.
-        let body_size =
-            Protocol::validate_response_header(&response_header, command).map_err(|e| {
-                debug!("Response header rejected: {}", e);
-                self.poisoned = true;
-                e
-            })?;
+        // A response for a different command means the stream is out of
+        // step, and its body size cannot be trusted to drain it.
+        let body_size = Protocol::validate_response_header(&response_header, command)?;
         debug!("Expected response body size: {}", body_size);
 
-        // Read response body with size validation
-        let response_body = if body_size > 0 {
-            debug!("Reading response body ({} bytes)...", body_size);
-            let body = Protocol::read_variable_bytes(&mut self.stream, body_size as usize)
-                .map_err(|e| {
-                    debug!("Failed to read response body: {}", e);
-                    self.poisoned = true;
-                    e
-                })?;
-            debug!(
-                "Response body received ({} bytes): {:02x?}",
-                body.len(),
-                if body.len() <= 100 {
-                    &body[..]
-                } else {
-                    &body[..100]
-                }
-            );
-            body
-        } else {
-            debug!("No response body expected");
-            Vec::new()
-        };
-
-        Ok(response_body)
+        Protocol::read_variable_bytes(&mut self.stream, body_size as usize)
     }
 }
 
@@ -627,15 +618,21 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    /// Serve one request on a loopback socket, answering with a response
-    /// header for `reply_command` and the given body.
-    fn one_shot_server(reply_command: &'static str, reply_body: Vec<u8>) -> u16 {
+    /// A client on a loopback server that answers one request, `delay` after
+    /// it came in, with a response header for `reply_command` and the body.
+    fn client_with_reply(
+        reply_command: &'static str,
+        reply_body: Vec<u8>,
+        delay: Duration,
+        read_timeout: Duration,
+    ) -> NanonisClient {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut header = [0u8; HEADER_SIZE];
             sock.read_exact(&mut header).unwrap();
+            thread::sleep(delay);
             let reply = Protocol::create_command_header(reply_command, reply_body.len() as u32);
             sock.write_all(&reply).unwrap();
             sock.write_all(&reply_body).unwrap();
@@ -643,17 +640,20 @@ mod tests {
             let mut sink = Vec::new();
             let _ = sock.read_to_end(&mut sink);
         });
-        port
+        NanonisClient::builder()
+            .address("127.0.0.1")
+            .port(port)
+            .read_timeout(read_timeout)
+            .build()
+            .unwrap()
     }
+
+    const NO_DELAY: Duration = Duration::ZERO;
+    const LONG: Duration = Duration::from_secs(10);
 
     #[test]
     fn command_mismatch_poisons_connection() {
-        let port = one_shot_server("Scan.Start", vec![0u8; 8]);
-        let mut client = NanonisClient::builder()
-            .address("127.0.0.1")
-            .port(port)
-            .build()
-            .unwrap();
+        let mut client = client_with_reply("Scan.Start", vec![0u8; 8], NO_DELAY, LONG);
 
         let err = client
             .quick_send_raw("Bias.Get", vec![], vec![])
@@ -669,15 +669,73 @@ mod tests {
 
     #[test]
     fn matching_response_leaves_connection_healthy() {
-        let port = one_shot_server("Bias.Get", vec![0u8; 8]);
-        let mut client = NanonisClient::builder()
-            .address("127.0.0.1")
-            .port(port)
-            .build()
-            .unwrap();
+        let mut client = client_with_reply("Bias.Get", vec![0u8; 8], NO_DELAY, LONG);
 
         let body = client.quick_send_raw("Bias.Get", vec![], vec![]).unwrap();
         assert_eq!(body.len(), 8);
         assert!(!client.is_poisoned());
+    }
+
+    #[test]
+    fn waiting_command_outlives_the_read_timeout() {
+        let read_timeout = Duration::from_millis(50);
+        let mut client = client_with_reply(
+            "ZCtrl.Withdraw",
+            vec![0u8; 8],
+            Duration::from_millis(200),
+            read_timeout,
+        );
+        client
+            .z_ctrl_withdraw(true, Duration::from_secs(5))
+            .unwrap();
+        assert!(!client.is_poisoned());
+        assert_eq!(client.stream.read_timeout().unwrap(), Some(read_timeout));
+    }
+
+    fn sized(text: &str) -> Vec<u8> {
+        [&(text.len() as u32).to_be_bytes(), text.as_bytes()].concat()
+    }
+
+    #[test]
+    fn sweep_start_returns_its_rows() {
+        let mut body = Vec::new();
+        body.extend(8u32.to_be_bytes()); // channel names size
+        body.extend(1u32.to_be_bytes()); // one channel
+        body.extend(sized("Bias"));
+        body.extend(2u32.to_be_bytes()); // rows
+        body.extend(3u32.to_be_bytes()); // columns
+        for value in 0..6u8 {
+            body.extend(f32::from(value).to_be_bytes());
+        }
+        body.extend([0u8; 8]);
+        let mut client = client_with_reply("BiasSwp.Start", body, NO_DELAY, LONG);
+        let (names, data) = client.bias_sweep_start(true, true, 0, "", false).unwrap();
+        assert_eq!(names, ["Bias"]);
+        assert_eq!(data, [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]);
+    }
+
+    #[test]
+    fn version_get_reads_both_strings() {
+        let mut body = [sized("Nanonis SPM Control Software"), sized("Generic 5")].concat();
+        body.extend(11798u32.to_be_bytes());
+        body.extend(11797u32.to_be_bytes());
+        body.extend([0u8; 8]);
+        let mut client = client_with_reply("Util.VersionGet", body, NO_DELAY, LONG);
+        let version = client.util_version_get().unwrap();
+        assert_eq!(version.version, "Generic 5");
+        assert_eq!(version.rt_engine_release, 11797);
+    }
+
+    /// The two PLL gain getters read two of the three floats the server
+    /// sends. The third one must not be taken for an error status.
+    #[test]
+    fn leftover_reply_fields_are_not_an_error_status() {
+        let mut body = Vec::new();
+        for value in [1.5f32, 0.01, 150.0] {
+            body.extend_from_slice(&value.to_be_bytes());
+        }
+        body.extend_from_slice(&[0u8; 8]);
+        let mut client = client_with_reply("PLL.AmpCtrlGainGet", body, NO_DELAY, LONG);
+        assert_eq!(client.pll_amp_ctrl_gain_get(1).unwrap(), (1.5, 0.01));
     }
 }

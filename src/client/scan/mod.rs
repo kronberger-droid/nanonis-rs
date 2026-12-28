@@ -566,7 +566,8 @@ impl NanonisClient {
         &mut self,
         timeout: Duration,
     ) -> Result<(bool, String), NanonisError> {
-        let result = self.quick_send(
+        let result = self.quick_send_waiting(
+            timeout,
             "Scan.WaitEndOfScan",
             vec![NanonisValue::I32(
                 timeout.as_millis().min(i32::MAX as u128) as i32
@@ -619,7 +620,8 @@ impl NanonisClient {
         &mut self,
         timeout: Duration,
     ) -> Result<ScanLineEnd, NanonisError> {
-        let result = self.quick_send(
+        let result = self.quick_send_waiting(
+            timeout,
             "Scan.WaitEndOfLine",
             vec![NanonisValue::I32(
                 timeout.as_millis().min(i32::MAX as u128) as i32

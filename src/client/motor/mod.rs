@@ -67,7 +67,8 @@ impl NanonisClient {
         group: MotorGroup,
         timeout: Duration,
     ) -> Result<Position3D, NanonisError> {
-        let result = self.quick_send(
+        let result = self.quick_send_waiting(
+            timeout,
             "Motor.PosGet",
             vec![
                 NanonisValue::U32(group.into()),
