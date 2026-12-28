@@ -74,19 +74,7 @@ impl NanonisClient {
 
         if result.len() >= 8 {
             let channel_names = result[2].as_string_array()?.to_vec();
-            let rows = result[3].as_i32()? as usize;
-            let cols = result[4].as_i32()? as usize;
-
-            // Parse 2D data array
-            let flat_data = result[5].as_f32_array()?;
-            let mut data_2d = Vec::with_capacity(rows);
-            for row in 0..rows {
-                let start_idx = row * cols;
-                let end_idx = start_idx + cols;
-                if end_idx <= flat_data.len() {
-                    data_2d.push(flat_data[start_idx..end_idx].to_vec());
-                }
-            }
+            let data_2d = result[5].as_f32_2d_array()?.clone();
 
             let parameters = result[7].as_f32_array()?.to_vec();
 
