@@ -131,7 +131,7 @@ impl TCPLoggerStream {
 
     /// Read a single raw frame from the stream without filtering.
     ///
-    /// Unlike [`read_frame`], this returns every frame including the
+    /// Unlike [`read_frame`](Self::read_frame), this returns every frame including the
     /// counter-0 metadata frame. Use this only if you need to inspect
     /// the signal index metadata.
     pub fn read_frame_raw(&mut self) -> Result<SignalFrame, NanonisError> {
@@ -152,12 +152,14 @@ impl TCPLoggerStream {
         let state_val = cursor.read_u16::<BigEndian>()?;
         let _state = TCPLogStatus::try_from(state_val as i32)?;
 
-        // Calculate total frame size and read data portion
-        let data_size = (num_channels as usize)
-            .checked_mul(4) // 4 bytes per f32
-            .ok_or_else(|| {
-                NanonisError::Protocol(format!("Channel count overflow: {num_channels} channels"))
-            })?;
+        // More channels than the logger has means the stream is out of step.
+        // Without the check a garbage count asks for a buffer of up to 16 GB.
+        if num_channels > u32::from(crate::MAX_TCP_CHANNEL) + 1 {
+            return Err(NanonisError::Protocol(format!(
+                "TCP Logger frame claims {num_channels} channels"
+            )));
+        }
+        let data_size = num_channels as usize * size_of::<f32>();
         self.buffer.resize(data_size, 0);
 
         self.stream
@@ -202,6 +204,16 @@ mod tests {
             matches!(err, NanonisError::Timeout(ref ctx) if ctx.contains("frame header")),
             "expected Timeout, got {err:?}"
         );
+    }
+
+    #[test]
+    fn garbage_channel_count_is_protocol() {
+        let (mut logger, mut peer) = silent_stream(Duration::from_secs(5));
+        let mut header = [0u8; 18];
+        header[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        std::io::Write::write_all(&mut peer, &header).unwrap();
+        let err = logger.read_frame_raw().unwrap_err();
+        assert!(err.is_protocol(), "expected Protocol, got {err:?}");
     }
 
     #[test]

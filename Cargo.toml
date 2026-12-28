@@ -2,6 +2,7 @@
 name = "nanonis-rs"
 version = "0.5.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Rust client library for Nanonis SPM system control via TCP"
 repository = "https://github.com/kronberger-droid/nanonis-rs"
 license = "MIT"
@@ -9,10 +10,9 @@ authors = ["Martin Kronberger <kronberger@proton.me>"]
 keywords = ["nanonis", "spm", "stm", "afm", "microscopy"]
 categories = ["science", "api-bindings"]
 readme = "README.md"
-homepage = "https://github.com/kronberger-droid/nanonis-rs"
 documentation = "https://docs.rs/nanonis-rs"
 # Keep the published crate lean: ship only source + docs, not dev/CI files
-# or the 3.6 MB protocol manual.
+# or the protocol manual (400 kB of markdown).
 exclude = [
     "docs/",
     "CLAUDE.md",

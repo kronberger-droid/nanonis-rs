@@ -547,15 +547,15 @@ impl NanonisClient {
             "Util.VersionGet",
             vec![],
             vec![],
-            vec!["+*c", "+*c", "I", "I"],
+            vec!["i", "*-c", "i", "*-c", "I", "I"],
         )?;
 
-        if result.len() >= 4 {
+        if result.len() >= 6 {
             Ok(VersionInfo {
-                product_line: result[0].as_string()?.to_string(),
-                version: result[1].as_string()?.to_string(),
-                host_app_release: result[2].as_u32()?,
-                rt_engine_release: result[3].as_u32()?,
+                product_line: result[1].as_string()?.to_string(),
+                version: result[3].as_string()?.to_string(),
+                host_app_release: result[4].as_u32()?,
+                rt_engine_release: result[5].as_u32()?,
             })
         } else {
             Err(NanonisError::Protocol(

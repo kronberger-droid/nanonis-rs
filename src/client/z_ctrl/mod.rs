@@ -372,7 +372,13 @@ impl NanonisClient {
         timeout_ms: Duration,
     ) -> Result<(), NanonisError> {
         let wait_flag = if wait_until_finished { 1u32 } else { 0u32 };
-        self.quick_send(
+        let wait = if wait_until_finished {
+            timeout_ms
+        } else {
+            Duration::ZERO
+        };
+        self.quick_send_waiting(
+            wait,
             "ZCtrl.Withdraw",
             vec![
                 NanonisValue::U32(wait_flag),

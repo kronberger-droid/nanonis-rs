@@ -35,7 +35,12 @@ impl NanonisClient {
             vec!["i"],
         )?;
         match result.first() {
-            Some(value) => Ok(SignalIndex::new(value.as_i32()? as u8)),
+            Some(value) => {
+                let index = value.as_i32()?;
+                usize::try_from(index)
+                    .map_err(|_| NanonisError::Protocol(format!("Invalid signal index: {index}")))?
+                    .try_into()
+            }
             None => Err(NanonisError::Protocol(
                 "No signal index returned".to_string(),
             )),

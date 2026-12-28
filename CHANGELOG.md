@@ -7,17 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `SignalIndex` converts from `usize` with `TryFrom` instead
+  of `From`. The old conversion truncated to `u8`, so an index of 300
+  silently became 44; it now fails for anything beyond 127. Construction
+  from `u8` is unchanged.
+- `Cargo.toml` declares `rust-version = "1.85"`, the minimum for the 2024
+  edition.
+- Commands reach the server in one write with `TCP_NODELAY` set. Header and
+  body used to go out separately, which cost every command with arguments a
+  delayed acknowledgement, about 40 ms on a loopback connection.
+- `scan_wait_end_of_scan`, `scan_wait_end_of_line`, `motor_pos_get`, and
+  `z_ctrl_withdraw` and `tip_shaper_start` when told to wait, extend the
+  read timeout by their own `timeout`. A wait longer than the configured
+  read timeout used to fail on the client side and poison the connection.
+
 ### Fixed
 
+- `bias_spectr_start`, `z_spectr_start`, `bias_sweep_start`,
+  `gen_swp_start`, `lockin_freq_swp_start`, `current_gains_get` and
+  `util_version_get` could not succeed, since they read a value back as a
+  type other than the one parsed.
+- A garbage length in a reply is a `NanonisError::Protocol`. It could reach
+  an allocation and panic. The same goes for the channel count of a TCP
+  Logger frame.
+- An error description that is not UTF-8 no longer hides the error.
+- `osci_hr_ch_get` fails on a signal index out of range instead of
+  truncating it.
 - A response header naming a different command now poisons the connection,
   like an I/O failure. Previously it returned `NanonisError::Protocol` and
   left the unread body on the socket, so the next command read the wrong
   reply. Later commands are refused until `reconnect()`.
 - A nonzero error status with an empty or whitespace-only description is
   now `NanonisError::Server` with a placeholder message. It used to read as
-  success. `scan_props_get` applies this after its fallback to the core
-  layout only when the trailer accounts for the rest of the reply, so
-  fields of a firmware between the two layouts are not read as a status.
+  success. The status is only checked when the trailer accounts for the
+  rest of the reply, so fields a method does not parse, or those of another
+  firmware, are not read as a status.
 - `osci2t_ch_set`/`osci2t_ch_get` send `Osci2T.ChsSet`/`Osci2T.ChsGet`, and
   `z_spectr_retract_second_set`/`z_spectr_retract_second_get` send
   `ZSpectr.Retract2ndSet`/`ZSpectr.Retract2ndGet`, the names in the spec.
@@ -30,9 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bias_sweep_props_get` (`BiasSwp.PropsGet`) and `signals_in_slots_get`
   (`Signals.InSlotsGet`) are marked as absent from the spec revision the
   crate targets (R14718); the server may not implement them.
-- README: `safe_tip_on_drop` is described as opt-in and skipped on a
-  poisoned connection; Quick Start version and toolchain requirement match
-  `Cargo.toml`. CLAUDE.md no longer claims there are no unit tests.
+- The README is cut down to a pitch, install and pointers.
 
 ## [0.5.0] - 2026-08-12
 

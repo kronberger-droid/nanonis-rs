@@ -202,7 +202,9 @@ impl NanonisClient {
 
         if result.len() >= 8 {
             let gains = result[2].as_string_array()?.to_vec();
-            let gain_index = result[3].as_u16()?;
+            let gain_index = result[3].as_i32()?;
+            let gain_index = u16::try_from(gain_index)
+                .map_err(|_| NanonisError::Protocol(format!("Invalid gain index: {gain_index}")))?;
             let filters = result[6].as_string_array()?.to_vec();
             let filter_index = result[7].as_i32()?;
             Ok((gains, gain_index, filters, filter_index))

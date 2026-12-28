@@ -36,19 +36,8 @@ fn parse_scan_props(body: &[u8]) -> Result<ScanProps, NanonisError> {
         }
     };
 
-    // The error trailer sits immediately after the data we consumed. After
-    // the fallback that is a guess: a firmware between the two layouts
-    // leaves data fields there, and reading them as a status would raise a
-    // spurious `Server` error. So the trailer is only trusted when it
-    // accounts for the rest of the body.
-    if full || Protocol::error_info_ends_body(body, data_end) {
-        Protocol::parse_error_info(body, data_end)?;
-    } else {
-        log::debug!(
-            "Scan.PropsGet: {} bytes after the core fields are not an error trailer, skipping the status check",
-            body.len().saturating_sub(data_end)
-        );
-    }
+    // The error trailer sits immediately after the data we consumed.
+    Protocol::parse_error_info(body, data_end)?;
 
     let continuous_scan = result[0].as_u32()? == 1;
     let bouncy_scan = result[1].as_u32()? == 1;
@@ -577,7 +566,8 @@ impl NanonisClient {
         &mut self,
         timeout: Duration,
     ) -> Result<(bool, String), NanonisError> {
-        let result = self.quick_send(
+        let result = self.quick_send_waiting(
+            timeout,
             "Scan.WaitEndOfScan",
             vec![NanonisValue::I32(
                 timeout.as_millis().min(i32::MAX as u128) as i32
@@ -630,7 +620,8 @@ impl NanonisClient {
         &mut self,
         timeout: Duration,
     ) -> Result<ScanLineEnd, NanonisError> {
-        let result = self.quick_send(
+        let result = self.quick_send_waiting(
+            timeout,
             "Scan.WaitEndOfLine",
             vec![NanonisValue::I32(
                 timeout.as_millis().min(i32::MAX as u128) as i32
