@@ -2,7 +2,7 @@ use crate::error::NanonisError;
 use crate::types::NanonisValue;
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use log::debug;
-use std::io::Read;
+use std::io::{Cursor, Read};
 
 // Protocol constants
 pub const COMMAND_SIZE: usize = 32;
@@ -52,6 +52,12 @@ pub struct Protocol;
 
 impl Protocol {
     /// Parse error information from the end of a response body using safe slice operations
+    ///
+    /// The trailer closes the body. When the bytes at `data_end_cursor` do
+    /// not, the reply holds more fields than were parsed (a layout of another
+    /// firmware, or one this crate reads only in part), and what is there is
+    /// data. Reading it as a status would turn a good reply into a `Server`
+    /// error, so the status check is skipped.
     pub fn parse_error_info(body: &[u8], data_end_cursor: usize) -> Result<(), NanonisError> {
         // Get error section safely
         let error_section = match body.get(data_end_cursor..) {
@@ -73,21 +79,21 @@ impl Protocol {
             size_bytes
                 .try_into()
                 .map_err(|_| NanonisError::Protocol("Invalid error size format".into()))?,
-        ) as usize;
+        );
 
-        let message = if error_desc_size > 0 {
-            // Safe message extraction with bounds checking
-            let message_slice = message_bytes
-                .get(..error_desc_size)
-                .ok_or_else(|| NanonisError::Protocol("Error message truncated".into()))?;
+        if usize::try_from(error_desc_size) != Ok(message_bytes.len()) {
+            debug!(
+                "{} bytes after the parsed fields are not an error trailer, \
+                 skipping the status check",
+                error_section.len()
+            );
+            return Ok(());
+        }
 
-            // Use from_utf8 for better error handling
-            std::str::from_utf8(message_slice)
-                .map_err(|_| NanonisError::Protocol("Invalid UTF-8 in error message".into()))?
-                .trim()
-        } else {
-            ""
-        };
+        // Lossy, since a description in another encoding must not hide the
+        // error it describes.
+        let message = String::from_utf8_lossy(message_bytes);
+        let message = message.trim();
 
         // The status is the error flag; the description is optional.
         if error_status != 0 || !message.is_empty() {
@@ -103,29 +109,6 @@ impl Protocol {
         }
 
         Ok(())
-    }
-
-    /// Whether an error trailer starting at `cursor` accounts for exactly the
-    /// rest of `body`: 8 bytes of status and description size, then a
-    /// description of that size and nothing after it.
-    ///
-    /// A caller that had to guess where the data ends (a reply layout that
-    /// differs between firmware versions) uses this to tell the trailer from
-    /// leftover data fields before trusting its status.
-    pub(crate) fn error_info_ends_body(body: &[u8], cursor: usize) -> bool {
-        let Some(section) = body.get(cursor..) else {
-            return false;
-        };
-        let Some(size_bytes) = section.get(4..ERROR_INFO_SIZE) else {
-            return false;
-        };
-        let Ok(size_bytes) = <[u8; 4]>::try_from(size_bytes) else {
-            return false;
-        };
-        usize::try_from(i32::from_be_bytes(size_bytes))
-            .ok()
-            .and_then(|size| size.checked_add(ERROR_INFO_SIZE))
-            .is_some_and(|trailer_len| trailer_len == section.len())
     }
 
     /// Helper for reading exact byte counts with better error messages
@@ -309,14 +292,74 @@ impl Protocol {
         Ok(())
     }
 
-    /// Validate that a network-derived array length is within sane bounds.
-    fn validate_array_len(len: usize, type_desc: &str) -> Result<(), NanonisError> {
-        if len > MAX_ARRAY_ELEMENTS {
-            return Err(NanonisError::Protocol(format!(
-                "Array length {len} exceeds maximum ({MAX_ARRAY_ELEMENTS}) for type '{type_desc}'"
-            )));
+    /// Check a length taken from the wire against the bytes that are left.
+    ///
+    /// A garbage length (a negative count cast to `usize`, a reply parsed at
+    /// the wrong offset) would otherwise reach an allocation, which panics or
+    /// aborts instead of returning an error.
+    fn check_len(
+        cursor: &Cursor<&[u8]>,
+        len: usize,
+        element_size: usize,
+    ) -> Result<(), NanonisError> {
+        let left = cursor
+            .get_ref()
+            .len()
+            .saturating_sub(cursor.position() as usize);
+        match len.checked_mul(element_size) {
+            Some(bytes) if bytes <= left => Ok(()),
+            _ => Err(NanonisError::Protocol(format!(
+                "Length {len} does not fit the {left} bytes left in the reply"
+            ))),
         }
-        Ok(())
+    }
+
+    /// The length a `*` type takes from the value parsed before it.
+    fn previous_len(parsed: &[NanonisValue], type_desc: &str) -> Result<usize, NanonisError> {
+        match parsed.last() {
+            Some(NanonisValue::U32(len)) => Ok(*len as usize),
+            Some(NanonisValue::I32(len)) => Ok(*len as usize),
+            _ => Err(NanonisError::Protocol(format!(
+                "No length before type '{type_desc}'"
+            ))),
+        }
+    }
+
+    /// Read an array whose length is prepended (`+*x`) or in the previous
+    /// value (`*x`).
+    fn read_array<T>(
+        cursor: &mut Cursor<&[u8]>,
+        parsed: &[NanonisValue],
+        type_desc: &str,
+        read: impl Fn(&mut Cursor<&[u8]>) -> std::io::Result<T>,
+    ) -> Result<Vec<T>, NanonisError> {
+        let len = if type_desc.starts_with('+') {
+            cursor.read_u32::<BigEndian>()? as usize
+        } else {
+            Self::previous_len(parsed, type_desc)?
+        };
+        Self::check_len(cursor, len, size_of::<T>())?;
+        Ok((0..len)
+            .map(|_| read(cursor))
+            .collect::<std::io::Result<_>>()?)
+    }
+
+    fn read_string(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<String, NanonisError> {
+        Self::check_len(cursor, len, 1)?;
+        let mut bytes = vec![0u8; len];
+        cursor.read_exact(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Read `count` strings, each with its length prepended.
+    fn read_strings(cursor: &mut Cursor<&[u8]>, count: usize) -> Result<Vec<String>, NanonisError> {
+        Self::check_len(cursor, count, size_of::<u32>())?;
+        (0..count)
+            .map(|_| {
+                let len = cursor.read_u32::<BigEndian>()? as usize;
+                Self::read_string(cursor, len)
+            })
+            .collect()
     }
 
     /// Parse response data according to type specifications.
@@ -325,7 +368,7 @@ impl Protocol {
         response: &[u8],
         response_types: &[&str],
     ) -> Result<(Vec<NanonisValue>, usize), NanonisError> {
-        let mut cursor = std::io::Cursor::new(response);
+        let mut cursor = Cursor::new(response);
         let mut result = Vec::with_capacity(response_types.len());
 
         for &response_type in response_types {
@@ -338,201 +381,43 @@ impl Protocol {
                 "d" => NanonisValue::F64(cursor.read_f64::<BigEndian>()?),
 
                 t if t.contains("*f") => {
-                    let len = if t.starts_with("+") {
-                        cursor.read_u32::<BigEndian>()? as usize
-                    } else if let Some(prev_val) = result.last() {
-                        match prev_val {
-                            NanonisValue::U32(len) => *len as usize,
-                            NanonisValue::I32(len) => *len as usize,
-                            _ => {
-                                return Err(NanonisError::Protocol(
-                                    "Array length not found".to_string(),
-                                ));
-                            }
-                        }
-                    } else {
-                        return Err(NanonisError::Protocol(
-                            "Array length not specified".to_string(),
-                        ));
-                    };
-
-                    Self::validate_array_len(len, t)?;
-                    let mut arr = Vec::with_capacity(len);
-                    for _ in 0..len {
-                        arr.push(cursor.read_f32::<BigEndian>()?);
-                    }
-                    NanonisValue::ArrayF32(arr)
+                    NanonisValue::ArrayF32(Self::read_array(&mut cursor, &result, t, |c| {
+                        c.read_f32::<BigEndian>()
+                    })?)
                 }
-
                 t if t.contains("*d") => {
-                    let len = if t.starts_with("+") {
-                        cursor.read_u32::<BigEndian>()? as usize
-                    } else if let Some(prev_val) = result.last() {
-                        match prev_val {
-                            NanonisValue::U32(len) => *len as usize,
-                            NanonisValue::I32(len) => *len as usize,
-                            _ => {
-                                return Err(NanonisError::Protocol(
-                                    "Array length not found".to_string(),
-                                ));
-                            }
-                        }
-                    } else {
-                        return Err(NanonisError::Protocol(
-                            "Array length not specified".to_string(),
-                        ));
-                    };
-
-                    Self::validate_array_len(len, t)?;
-                    let mut arr = Vec::with_capacity(len);
-                    for _ in 0..len {
-                        arr.push(cursor.read_f64::<BigEndian>()?);
-                    }
-                    NanonisValue::ArrayF64(arr)
+                    NanonisValue::ArrayF64(Self::read_array(&mut cursor, &result, t, |c| {
+                        c.read_f64::<BigEndian>()
+                    })?)
                 }
-
-                t if t.contains("*i") => {
-                    let len = if t.starts_with("+") {
-                        cursor.read_u32::<BigEndian>()? as usize
-                    } else if let Some(prev_val) = result.last() {
-                        match prev_val {
-                            NanonisValue::U32(len) => *len as usize,
-                            NanonisValue::I32(len) => *len as usize,
-                            _ => {
-                                return Err(NanonisError::Protocol(
-                                    "Array length not found".to_string(),
-                                ));
-                            }
-                        }
-                    } else {
-                        return Err(NanonisError::Protocol(
-                            "Array length not specified".to_string(),
-                        ));
-                    };
-
-                    Self::validate_array_len(len, t)?;
-                    let mut arr = Vec::with_capacity(len);
-                    for _ in 0..len {
-                        arr.push(cursor.read_i32::<BigEndian>()?);
-                    }
-                    NanonisValue::ArrayI32(arr)
+                t if t.contains("*i") || t == "*+i" => {
+                    NanonisValue::ArrayI32(Self::read_array(&mut cursor, &result, t, |c| {
+                        c.read_i32::<BigEndian>()
+                    })?)
                 }
-
                 t if t.contains("*I") => {
-                    let len = if t.starts_with("+") {
-                        cursor.read_u32::<BigEndian>()? as usize
-                    } else if let Some(prev_val) = result.last() {
-                        match prev_val {
-                            NanonisValue::U32(len) => *len as usize,
-                            NanonisValue::I32(len) => *len as usize,
-                            _ => {
-                                return Err(NanonisError::Protocol(
-                                    "Array length not found".to_string(),
-                                ));
-                            }
-                        }
-                    } else {
-                        return Err(NanonisError::Protocol(
-                            "Array length not specified".to_string(),
-                        ));
-                    };
-
-                    Self::validate_array_len(len, t)?;
-                    let mut arr = Vec::with_capacity(len);
-                    for _ in 0..len {
-                        arr.push(cursor.read_u32::<BigEndian>()?);
-                    }
-                    NanonisValue::ArrayU32(arr)
+                    NanonisValue::ArrayU32(Self::read_array(&mut cursor, &result, t, |c| {
+                        c.read_u32::<BigEndian>()
+                    })?)
                 }
 
-                // Handle string arrays with prepended length
+                // String array with its total byte size and count prepended
                 "+*c" => {
-                    // First read total byte size (we don't use this, but it's in the protocol)
                     let _total_size = cursor.read_u32::<BigEndian>()?;
-                    // Then read number of strings
-                    let num_strings = cursor.read_u32::<BigEndian>()? as usize;
-                    Self::validate_array_len(num_strings, "+*c")?;
-                    let mut strings = Vec::with_capacity(num_strings);
-
-                    for _ in 0..num_strings {
-                        let string_len = cursor.read_u32::<BigEndian>()? as usize;
-                        let mut string_bytes = vec![0u8; string_len];
-                        cursor.read_exact(&mut string_bytes)?;
-                        let string = String::from_utf8_lossy(&string_bytes).to_string();
-                        strings.push(string);
-                    }
-
-                    NanonisValue::ArrayString(strings)
+                    let count = cursor.read_u32::<BigEndian>()? as usize;
+                    NanonisValue::ArrayString(Self::read_strings(&mut cursor, count)?)
                 }
 
-                // Handle string arrays with count from previous variable
+                // String array with the count in the previous value
                 "*+c" => {
-                    // Get string count from previous variable (should be an integer)
-                    let num_strings = match result.last() {
-                        Some(NanonisValue::I32(count)) => *count as usize,
-                        Some(NanonisValue::U32(count)) => *count as usize,
-                        _ => {
-                            return Err(NanonisError::Protocol(
-                                "String count not found for *+c type".to_string(),
-                            ));
-                        }
-                    };
-
-                    Self::validate_array_len(num_strings, "*+c")?;
-                    let mut strings = Vec::with_capacity(num_strings);
-                    for _ in 0..num_strings {
-                        let string_len = cursor.read_u32::<BigEndian>()? as usize;
-                        let mut string_bytes = vec![0u8; string_len];
-                        cursor.read_exact(&mut string_bytes)?;
-                        let string = String::from_utf8_lossy(&string_bytes).to_string();
-                        strings.push(string);
-                    }
-
-                    NanonisValue::ArrayString(strings)
+                    let count = Self::previous_len(&result, response_type)?;
+                    NanonisValue::ArrayString(Self::read_strings(&mut cursor, count)?)
                 }
 
-                // Handle dynamic strings (*-c) where length comes from previous variable
+                // String with its length in the previous value
                 "*-c" => {
-                    // Get string length from previous variable (should be an integer)
-                    let string_length = match result.last() {
-                        Some(NanonisValue::I32(len)) => *len as usize,
-                        Some(NanonisValue::U32(len)) => *len as usize,
-                        _ => {
-                            return Err(NanonisError::Protocol(
-                                "String length not found for *-c type".to_string(),
-                            ));
-                        }
-                    };
-
-                    // Read string bytes
-                    let mut string_bytes = vec![0u8; string_length];
-                    cursor.read_exact(&mut string_bytes)?;
-                    let string = String::from_utf8_lossy(&string_bytes).to_string();
-
-                    NanonisValue::String(string)
-                }
-
-                // Handle integer arrays with count from previous variable (*+i)
-                "*+i" => {
-                    // Get array count from previous variable (should be an integer)
-                    let array_count = match result.last() {
-                        Some(NanonisValue::I32(count)) => *count as usize,
-                        Some(NanonisValue::U32(count)) => *count as usize,
-                        _ => {
-                            return Err(NanonisError::Protocol(
-                                "Array count not found for *+i type".to_string(),
-                            ));
-                        }
-                    };
-
-                    // Read the integer array
-                    Self::validate_array_len(array_count, "*+i")?;
-                    let mut arr = Vec::with_capacity(array_count);
-                    for _ in 0..array_count {
-                        arr.push(cursor.read_i32::<BigEndian>()?);
-                    }
-
-                    NanonisValue::ArrayI32(arr)
+                    let len = Self::previous_len(&result, response_type)?;
+                    NanonisValue::String(Self::read_string(&mut cursor, len)?)
                 }
 
                 "2f" => {
@@ -560,6 +445,13 @@ impl Protocol {
                             ));
                         }
                     };
+
+                    if rows > MAX_ARRAY_ELEMENTS {
+                        return Err(NanonisError::Protocol(format!(
+                            "Row count {rows} exceeds maximum ({MAX_ARRAY_ELEMENTS})"
+                        )));
+                    }
+                    Self::check_len(&cursor, rows, cols.saturating_mul(size_of::<f32>()))?;
 
                     // Read the flat array data
                     let mut data_2d = Vec::with_capacity(rows);
@@ -920,6 +812,30 @@ mod tests {
     }
 
     #[test]
+    fn garbage_lengths_are_errors_not_panics() {
+        let negative = (-1i32).to_be_bytes();
+        for types in [["i", "*-c"], ["i", "*+c"], ["i", "*f"], ["i", "*+i"]] {
+            let err = Protocol::parse_response(&negative, &types).unwrap_err();
+            assert!(err.is_protocol(), "{types:?}: {err:?}");
+        }
+        for (rows, cols) in [(-1i32, 4i32), (4, -1), (-1, 0), (i32::MAX, i32::MAX)] {
+            let body = [rows.to_be_bytes(), cols.to_be_bytes()].concat();
+            let err = Protocol::parse_response(&body, &["i", "i", "2f"]).unwrap_err();
+            assert!(err.is_protocol(), "{rows}x{cols}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn error_info_keeps_a_description_that_is_not_utf8() {
+        let mut body = Vec::new();
+        body.write_i32::<BigEndian>(1).unwrap();
+        body.write_i32::<BigEndian>(3).unwrap();
+        body.extend_from_slice(b"5\xb5m"); // "5µm" in Latin-1
+        let err = Protocol::parse_error_info(&body, 0).unwrap_err();
+        assert_eq!(err.error_code(), Some(1));
+    }
+
+    #[test]
     fn error_info_too_short_is_ok() {
         Protocol::parse_error_info(&[0; 4], 0).unwrap();
     }
@@ -940,16 +856,6 @@ mod tests {
     }
 
     // ---- Array length cap ----
-
-    #[test]
-    fn array_len_validation() {
-        Protocol::validate_array_len(MAX_ARRAY_ELEMENTS, "*f").unwrap();
-        assert!(
-            Protocol::validate_array_len(MAX_ARRAY_ELEMENTS + 1, "*f")
-                .unwrap_err()
-                .is_protocol()
-        );
-    }
 
     // ---- Read helpers ----
 
