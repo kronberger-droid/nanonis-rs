@@ -470,7 +470,7 @@ impl NanonisClient {
 
     /// Send a command and return the raw, unparsed response body.
     ///
-    /// This is the lower half of [`quick_send`]: it serializes and sends the
+    /// This is the lower half of [`quick_send`](Self::quick_send): it serializes and sends the
     /// command, then reads the full response body **without** applying a
     /// return-type format string. Useful for commands whose reply layout
     /// varies across Nanonis firmware versions (e.g. `Scan.PropsGet`), where
