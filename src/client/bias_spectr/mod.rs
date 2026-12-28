@@ -276,19 +276,20 @@ impl NanonisClient {
             vec![],
             vec![],
             vec![
-                "H", "i", "H", "i", "i", "i", "*+c", "i", "i", "*+c", "i", "i", "*+c",
+                "H", "i", "H", "i", "i", "i", "*+c", "i", "i", "*+c", "H", "H",
             ],
         )?;
 
-        if result.len() >= 13 {
+        if result.len() >= 12 {
             Ok(BiasSpectrProps {
                 save_all: result[0].as_u16()? != 0,
                 num_sweeps: result[1].as_i32()?,
                 backward_sweep: result[2].as_u16()? != 0,
                 num_points: result[3].as_i32()?,
-                channels: result[6].as_string_array()?.to_vec(),
-                parameters: result[9].as_string_array()?.to_vec(),
-                fixed_parameters: result[12].as_string_array()?.to_vec(),
+                parameters: result[6].as_string_array()?.to_vec(),
+                fixed_parameters: result[9].as_string_array()?.to_vec(),
+                autosave: result[10].as_u16()? != 0,
+                show_save_dialog: result[11].as_u16()? != 0,
             })
         } else {
             Err(NanonisError::Protocol("Invalid props response".to_string()))
@@ -988,20 +989,10 @@ impl NanonisClient {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn bias_spectr_mls_mode_get(&mut self) -> Result<SweepMode, NanonisError> {
-        let result = self.quick_send(
-            "BiasSpectr.MLSModeGet",
-            vec![],
-            vec![],
-            vec!["i", "i", "*+c"],
-        )?;
+        let result = self.quick_send("BiasSpectr.MLSModeGet", vec![], vec![], vec!["i", "*-c"])?;
 
-        if result.len() >= 3 {
-            let modes = result[2].as_string_array()?;
-            if let Some(mode_str) = modes.first() {
-                SweepMode::try_from(mode_str.as_str())
-            } else {
-                Ok(SweepMode::Linear)
-            }
+        if result.len() >= 2 {
+            SweepMode::try_from(result[1].as_string()?)
         } else {
             Err(NanonisError::Protocol(
                 "Invalid MLS mode response".to_string(),
@@ -1060,8 +1051,8 @@ impl NanonisClient {
             .iter()
             .map(|s| s.integration_time.as_secs_f32())
             .collect();
-        let slew_rate: Vec<f32> = segments.iter().map(|s| s.max_slew_rate).collect();
         let steps: Vec<i32> = segments.iter().map(|s| s.steps).collect();
+        let lockin_run: Vec<u32> = segments.iter().map(|s| s.lockin_run.into()).collect();
 
         self.quick_send(
             "BiasSpectr.MLSValsSet",
@@ -1072,10 +1063,10 @@ impl NanonisClient {
                 NanonisValue::ArrayF32(initial_settling),
                 NanonisValue::ArrayF32(settling),
                 NanonisValue::ArrayF32(integration),
-                NanonisValue::ArrayF32(slew_rate),
                 NanonisValue::ArrayI32(steps),
+                NanonisValue::ArrayU32(lockin_run),
             ],
-            vec!["i", "*f", "*f", "*f", "*f", "*f", "*f", "*i"],
+            vec!["i", "*f", "*f", "*f", "*f", "*f", "*i", "*I"],
             vec![],
         )?;
         Ok(())
@@ -1106,7 +1097,7 @@ impl NanonisClient {
             "BiasSpectr.MLSValsGet",
             vec![],
             vec![],
-            vec!["i", "*f", "*f", "*f", "*f", "*f", "*f", "*i"],
+            vec!["i", "*f", "*f", "*f", "*f", "*f", "*i", "*I"],
         )?;
 
         if result.len() >= 8 {
@@ -1116,8 +1107,8 @@ impl NanonisClient {
             let initial_settling = result[3].as_f32_array()?;
             let settling = result[4].as_f32_array()?;
             let integration = result[5].as_f32_array()?;
-            let slew_rate = result[6].as_f32_array()?;
-            let steps = result[7].as_i32_array()?;
+            let steps = result[6].as_i32_array()?;
+            let lockin_run = result[7].as_u32_array()?;
 
             let mut segments = Vec::with_capacity(num_segments);
             for i in 0..num_segments {
@@ -1129,8 +1120,8 @@ impl NanonisClient {
                     )?,
                     settling_time: duration_from_secs_f32(*settling.get(i).unwrap_or(&0.0))?,
                     integration_time: duration_from_secs_f32(*integration.get(i).unwrap_or(&0.0))?,
-                    max_slew_rate: *slew_rate.get(i).unwrap_or(&1.0),
                     steps: *steps.get(i).unwrap_or(&100),
+                    lockin_run: lockin_run.get(i).is_some_and(|&run| run != 0),
                 });
             }
 

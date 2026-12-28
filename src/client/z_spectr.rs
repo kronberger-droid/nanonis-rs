@@ -1,9 +1,29 @@
 use super::NanonisClient;
 use crate::error::NanonisError;
-use crate::types::NanonisValue;
+use crate::types::{NanonisValue, duration_from_secs_f32};
+use std::time::Duration;
 
 /// Return type for Z spectroscopy start operation (channel names, data, bias values)
 pub type ZSpectroscopyResult = (Vec<String>, Vec<Vec<f32>>, Vec<f32>);
+
+/// Z spectroscopy timing configuration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZSpectrTiming {
+    /// Time for Z averaging before the sweep
+    pub z_averaging_time: Duration,
+    /// Initial settling time before the sweep starts
+    pub initial_settling_time: Duration,
+    /// Maximum slew rate in V/s (infinite for no limit)
+    pub max_slew_rate: f32,
+    /// Settling time at each point
+    pub settling_time: Duration,
+    /// Integration time at each point
+    pub integration_time: Duration,
+    /// Settling time at the end of the sweep
+    pub end_settling_time: Duration,
+    /// Time the Z-controller gets after the sweep
+    pub z_control_time: Duration,
+}
 
 impl NanonisClient {
     /// Open the Z Spectroscopy module.
@@ -313,12 +333,7 @@ impl NanonisClient {
     /// of the Z spectroscopy measurement.
     ///
     /// # Arguments
-    /// * `z_averaging_time_s` - Time to average signals at each Z position
-    /// * `initial_settling_time_s` - Initial settling time before measurement
-    /// * `maximum_slew_rate_vdivs` - Maximum slew rate in V/s
-    /// * `settling_time_s` - Settling time between measurement points
-    /// * `integration_time_s` - Integration time for each measurement point
-    /// * `end_settling_time_s` - Settling time at the end of sweep
+    /// * `timing` - A [`ZSpectrTiming`] struct with the timing configuration
     ///
     /// # Errors
     /// Returns `NanonisError` if communication fails or invalid timing parameters.
@@ -326,36 +341,31 @@ impl NanonisClient {
     /// # Examples
     /// ```no_run
     /// use nanonis_rs::NanonisClient;
+    /// use nanonis_rs::z_spectr::ZSpectrTiming;
+    /// use std::time::Duration;
     ///
     /// let mut client = NanonisClient::new("127.0.0.1", 6501)?;
     ///
-    /// // Fast spectroscopy settings
-    /// client.z_spectr_timing_set(0.01, 0.1, 1000.0, 0.01, 0.01, 0.1)?;
-    ///
-    /// // High-quality slow spectroscopy
-    /// client.z_spectr_timing_set(0.1, 0.5, 100.0, 0.05, 0.05, 0.2)?;
+    /// let timing = ZSpectrTiming {
+    ///     integration_time: Duration::from_millis(50),
+    ///     ..client.z_spectr_timing_get()?
+    /// };
+    /// client.z_spectr_timing_set(&timing)?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn z_spectr_timing_set(
-        &mut self,
-        z_averaging_time_s: f32,
-        initial_settling_time_s: f32,
-        maximum_slew_rate_vdivs: f32,
-        settling_time_s: f32,
-        integration_time_s: f32,
-        end_settling_time_s: f32,
-    ) -> Result<(), NanonisError> {
+    pub fn z_spectr_timing_set(&mut self, timing: &ZSpectrTiming) -> Result<(), NanonisError> {
         self.quick_send(
             "ZSpectr.TimingSet",
             vec![
-                NanonisValue::F32(z_averaging_time_s),
-                NanonisValue::F32(initial_settling_time_s),
-                NanonisValue::F32(maximum_slew_rate_vdivs),
-                NanonisValue::F32(settling_time_s),
-                NanonisValue::F32(integration_time_s),
-                NanonisValue::F32(end_settling_time_s),
+                NanonisValue::F32(timing.z_averaging_time.as_secs_f32()),
+                NanonisValue::F32(timing.initial_settling_time.as_secs_f32()),
+                NanonisValue::F32(timing.max_slew_rate),
+                NanonisValue::F32(timing.settling_time.as_secs_f32()),
+                NanonisValue::F32(timing.integration_time.as_secs_f32()),
+                NanonisValue::F32(timing.end_settling_time.as_secs_f32()),
+                NanonisValue::F32(timing.z_control_time.as_secs_f32()),
             ],
-            vec!["f", "f", "f", "f", "f", "f"],
+            vec!["f", "f", "f", "f", "f", "f", "f"],
             vec![],
         )?;
         Ok(())
@@ -366,13 +376,7 @@ impl NanonisClient {
     /// Returns all timing-related configuration parameters.
     ///
     /// # Returns
-    /// A tuple containing:
-    /// - `f32` - Z averaging time (s)
-    /// - `f32` - Initial settling time (s)
-    /// - `f32` - Maximum slew rate (V/s)
-    /// - `f32` - Settling time (s)
-    /// - `f32` - Integration time (s)
-    /// - `f32` - End settling time (s)
+    /// A [`ZSpectrTiming`] struct with the current configuration.
     ///
     /// # Errors
     /// Returns `NanonisError` if communication fails.
@@ -383,28 +387,28 @@ impl NanonisClient {
     ///
     /// let mut client = NanonisClient::new("127.0.0.1", 6501)?;
     ///
-    /// let (z_avg, init_settle, slew_rate, settle, integrate, end_settle) =
-    ///     client.z_spectr_timing_get()?;
-    /// println!("Integration time: {:.3} s, settling: {:.3} s", integrate, settle);
+    /// let timing = client.z_spectr_timing_get()?;
+    /// println!("Integration time: {:?}", timing.integration_time);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn z_spectr_timing_get(&mut self) -> Result<(f32, f32, f32, f32, f32, f32), NanonisError> {
+    pub fn z_spectr_timing_get(&mut self) -> Result<ZSpectrTiming, NanonisError> {
         let result = self.quick_send(
             "ZSpectr.TimingGet",
             vec![],
             vec![],
-            vec!["f", "f", "f", "f", "f", "f"],
+            vec!["f", "f", "f", "f", "f", "f", "f"],
         )?;
 
-        if result.len() >= 6 {
-            Ok((
-                result[0].as_f32()?,
-                result[1].as_f32()?,
-                result[2].as_f32()?,
-                result[3].as_f32()?,
-                result[4].as_f32()?,
-                result[5].as_f32()?,
-            ))
+        if result.len() >= 7 {
+            Ok(ZSpectrTiming {
+                z_averaging_time: duration_from_secs_f32(result[0].as_f32()?)?,
+                initial_settling_time: duration_from_secs_f32(result[1].as_f32()?)?,
+                max_slew_rate: result[2].as_f32()?,
+                settling_time: duration_from_secs_f32(result[3].as_f32()?)?,
+                integration_time: duration_from_secs_f32(result[4].as_f32()?)?,
+                end_settling_time: duration_from_secs_f32(result[5].as_f32()?)?,
+                z_control_time: duration_from_secs_f32(result[6].as_f32()?)?,
+            })
         } else {
             Err(NanonisError::Protocol(
                 "Invalid Z spectroscopy timing response".to_string(),
@@ -581,17 +585,19 @@ impl NanonisClient {
             "ZSpectr.PropsGet",
             vec![],
             vec![],
-            vec!["H", "i", "H", "I", "I", "I"],
+            vec![
+                "H", "i", "i", "i", "*+c", "i", "i", "*+c", "H", "H", "H", "H",
+            ],
         )?;
 
-        if result.len() >= 6 {
+        if result.len() >= 12 {
             Ok((
                 result[0].as_u16()? != 0,
                 result[1].as_i32()?,
-                result[2].as_u16()?,
-                result[3].as_u32()? != 0,
-                result[4].as_u32()? != 0,
-                result[5].as_u32()? != 0,
+                result[8].as_u16()?,
+                result[9].as_u16()? != 0,
+                result[10].as_u16()? != 0,
+                result[11].as_u16()? != 0,
             ))
         } else {
             Err(NanonisError::Protocol(
