@@ -724,7 +724,8 @@ impl NanonisClient {
             "PLL.AmpCtrlGainGet",
             vec![NanonisValue::I32(modulator_index)],
             vec!["i"],
-            vec!["f", "f"],
+            // The third is the integral gain, P gain over time constant.
+            vec!["f", "f", "f"],
         )?;
 
         match (response.first(), response.get(1)) {
@@ -888,7 +889,8 @@ impl NanonisClient {
             "PLL.PhasCtrlGainGet",
             vec![NanonisValue::I32(modulator_index)],
             vec!["i"],
-            vec!["f", "f"],
+            // The third is the integral gain, P gain over time constant.
+            vec!["f", "f", "f"],
         )?;
 
         if result.len() >= 2 {

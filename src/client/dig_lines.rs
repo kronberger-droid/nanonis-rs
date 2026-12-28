@@ -195,8 +195,8 @@ impl NanonisClient {
     pub fn dig_lines_ttl_val_get(&mut self, port: DigitalPort) -> Result<Vec<u32>, NanonisError> {
         let result = self.quick_send(
             "DigLines.TTLValGet",
-            vec![NanonisValue::U16(port.into())],
-            vec!["H"],
+            vec![NanonisValue::U32(u16::from(port).into())],
+            vec!["I"],
             vec!["i", "*I"],
         )?;
 

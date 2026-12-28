@@ -319,6 +319,11 @@ impl Protocol {
         match parsed.last() {
             Some(NanonisValue::U32(len)) => Ok(*len as usize),
             Some(NanonisValue::I32(len)) => Ok(*len as usize),
+            // Arrays in a row share the count in front of the first one.
+            Some(NanonisValue::ArrayF32(arr)) => Ok(arr.len()),
+            Some(NanonisValue::ArrayI32(arr)) => Ok(arr.len()),
+            Some(NanonisValue::ArrayU32(arr)) => Ok(arr.len()),
+            Some(NanonisValue::ArrayString(arr)) => Ok(arr.len()),
             _ => Err(NanonisError::Protocol(format!(
                 "No length before type '{type_desc}'"
             ))),

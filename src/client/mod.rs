@@ -2,9 +2,9 @@ use super::protocol::{HEADER_SIZE, Protocol};
 use crate::error::NanonisError;
 use crate::types::NanonisValue;
 use log::{debug, warn};
-use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 pub mod atom_track;
 pub mod auto_approach;
@@ -227,6 +227,34 @@ impl NanonisClientBuilder {
     }
 }
 
+/// How long Nanonis gets to listen on a port again after closing the old
+/// connection to it. 5 ms was enough on a local demo, 0 ms never was.
+const RELISTEN_PAUSE: Duration = Duration::from_millis(50);
+
+/// Close a connection and wait, up to `limit`, until the server has too.
+///
+/// Returns whether the server closed its side.
+fn close_and_wait(stream: &mut TcpStream, limit: Duration) -> bool {
+    // An error here means the connection is gone already.
+    if stream.shutdown(Shutdown::Write).is_err() {
+        return true;
+    }
+    let start = Instant::now();
+    let mut rest = [0u8; 4096];
+    loop {
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match stream.read(&mut rest) {
+            Ok(0) => return true,
+            Ok(_) => {} // a late reply to the command given up on
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
+    }
+}
+
 /// Apply the timeouts, and send small requests right away instead of
 /// letting the kernel collect them.
 fn configure_stream(stream: &TcpStream, config: &ConnectionConfig) -> Result<(), NanonisError> {
@@ -405,7 +433,12 @@ impl NanonisClient {
 
     /// Re-establish the TCP connection using the original address and configuration.
     ///
-    /// This drops the old stream, connects a new one, and clears the poisoned flag.
+    /// This closes the old stream, connects a new one, and clears the poisoned flag.
+    /// Nanonis serves one client per port and takes the next one only once it is done
+    /// with the last, so this waits for it to close the old connection: right away when
+    /// idle, after the running command otherwise, and at most the connect timeout. Past
+    /// that it connects anyway, and the next command can fail if Nanonis is still busy.
+    ///
     /// Use this after an I/O or framing error has poisoned the client, or when the Nanonis
     /// application has been restarted.
     pub fn reconnect(&mut self) -> Result<(), NanonisError> {
@@ -414,6 +447,13 @@ impl NanonisClient {
             .map_err(|_| NanonisError::Protocol(format!("Invalid address: {}", self.address)))?;
 
         debug!("Reconnecting to Nanonis at {}:{}", self.address, self.port);
+
+        // The old stream is of no use from here on, even if connecting fails.
+        self.poisoned = true;
+        if !close_and_wait(&mut self.stream, self.config.connect_timeout) {
+            warn!("Nanonis has not closed the old connection, connecting anyway");
+        }
+        std::thread::sleep(RELISTEN_PAUSE);
 
         let stream = TcpStream::connect_timeout(&socket_addr, self.config.connect_timeout)
             .map_err(|e| {
@@ -614,7 +654,6 @@ impl Drop for NanonisClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
     use std::net::TcpListener;
     use std::thread;
 
@@ -726,8 +765,58 @@ mod tests {
         assert_eq!(version.rt_engine_release, 11797);
     }
 
-    /// The two PLL gain getters read two of the three floats the server
-    /// sends. The third one must not be taken for an error status.
+    /// A server like Nanonis: it listens again only once it is done with the
+    /// client it has.
+    #[test]
+    fn reconnect_waits_for_the_server_to_let_go() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut old, _) = listener.accept().unwrap();
+            drop(listener);
+            old.read_to_end(&mut Vec::new()).unwrap();
+            thread::sleep(Duration::from_millis(200)); // the running command
+            let listener = TcpListener::bind(addr).unwrap();
+            drop(old);
+            let (mut new, _) = listener.accept().unwrap();
+            new.read_exact(&mut [0u8; HEADER_SIZE]).unwrap();
+            let reply = Protocol::create_command_header("Bias.Get", 12);
+            new.write_all(&reply).unwrap();
+            new.write_all(&[0u8; 12]).unwrap();
+            let _ = new.read_to_end(&mut Vec::new());
+        });
+        let mut client = NanonisClient::new("127.0.0.1", addr.port()).unwrap();
+        client.reconnect().unwrap();
+        assert_eq!(client.bias_get().unwrap(), 0.0);
+    }
+
+    #[test]
+    fn pll_gain_get_reports_a_server_error() {
+        let mut body = vec![0u8; 12];
+        body.extend(1u32.to_be_bytes());
+        body.extend(sized("Module not available"));
+        let mut client = client_with_reply("PLL.AmpCtrlGainGet", body, NO_DELAY, LONG);
+        let err = client.pll_amp_ctrl_gain_get(99).unwrap_err();
+        assert!(err.is_server_error(), "expected Server, got {err:?}");
+    }
+
+    #[test]
+    fn mls_segments_read_arrays_in_a_row() {
+        let mut body = 2u32.to_be_bytes().to_vec();
+        for value in [-1.0f32, 0.0, 0.0, 1.0, 0.1, 0.1, 0.2, 0.2, 0.3, 0.3] {
+            body.extend(value.to_be_bytes());
+        }
+        for value in [64u32, 32, 0, 1, 0, 0] {
+            body.extend(value.to_be_bytes());
+        }
+        let mut client = client_with_reply("BiasSpectr.MLSValsGet", body, NO_DELAY, LONG);
+        let segments = client.bias_spectr_mls_vals_get().unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!((segments[1].bias_start, segments[1].bias_end), (0.0, 1.0));
+        assert_eq!((segments[1].steps, segments[1].lockin_run), (32, true));
+    }
+
+    /// Fields a method does not read must not be taken for an error status.
     #[test]
     fn leftover_reply_fields_are_not_an_error_status() {
         let mut body = Vec::new();
@@ -735,7 +824,8 @@ mod tests {
             body.extend_from_slice(&value.to_be_bytes());
         }
         body.extend_from_slice(&[0u8; 8]);
-        let mut client = client_with_reply("PLL.AmpCtrlGainGet", body, NO_DELAY, LONG);
-        assert_eq!(client.pll_amp_ctrl_gain_get(1).unwrap(), (1.5, 0.01));
+        let mut client = client_with_reply("Osci.Unread", body, NO_DELAY, LONG);
+        let values = client.quick_send("Osci.Unread", vec![], vec![], vec!["f", "f"]);
+        assert_eq!(values.unwrap().len(), 2);
     }
 }

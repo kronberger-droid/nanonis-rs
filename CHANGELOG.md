@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `z_spectr_timing_set` takes and `z_spectr_timing_get` returns a
+  `ZSpectrTiming`, which has the Z control time that was missing.
+- **Breaking:** `MLSSegment` has `lockin_run` in place of `max_slew_rate`, and
+  `BiasSpectrProps` has `autosave` and `show_save_dialog` in place of
+  `channels`. The server has neither of the removed fields.
 - **Breaking:** `SignalIndex` converts from `usize` with `TryFrom` instead
   of `From`. The old conversion truncated to `u8`, so an index of 300
   silently became 44; it now fails for anything beyond 127. Construction
@@ -25,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `reconnect()` waits until Nanonis has let go of the old connection. It used
+  to return `Ok` and leave the next command to fail with a connection reset.
+- `z_spectr_timing_get`, `z_spectr_props_get`, `bias_spectr_props_get` and the
+  `bias_spectr_mls_*` methods follow the spec, checked against a Nanonis demo.
+- Replies with several arrays in a row parse. `pattern_cloud_get`, the marks
+  getters and `cpd_comp_data_get` could not succeed.
+- `pll_amp_ctrl_gain_get` and `pll_phas_ctrl_gain_get` report a server error.
+  They read one field too few and returned zeros.
+- `dig_lines_ttl_val_get` sends the port as the 32-bit value the server expects.
 - `bias_spectr_start`, `z_spectr_start`, `bias_sweep_start`,
   `gen_swp_start`, `lockin_freq_swp_start`, `current_gains_get` and
   `util_version_get` could not succeed, since they read a value back as a

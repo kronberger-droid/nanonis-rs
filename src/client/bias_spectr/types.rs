@@ -277,12 +277,14 @@ pub struct BiasSpectrProps {
     pub backward_sweep: bool,
     /// Number of points in the sweep
     pub num_points: i32,
-    /// List of recorded channel names
-    pub channels: Vec<String>,
     /// Sweep parameters
     pub parameters: Vec<String>,
     /// Fixed parameters
     pub fixed_parameters: Vec<String>,
+    /// Whether to save the data once the sweep is done
+    pub autosave: bool,
+    /// Whether to show the save dialog once the sweep is done
+    pub show_save_dialog: bool,
 }
 
 /// Bias spectroscopy advanced properties.
@@ -483,10 +485,10 @@ pub struct MLSSegment {
     pub settling_time: Duration,
     /// Integration time per point
     pub integration_time: Duration,
-    /// Maximum slew rate in V/s
-    pub max_slew_rate: f32,
     /// Number of steps in segment
     pub steps: i32,
+    /// Run the lock-in during the segment, when lock-in per segment is on
+    pub lockin_run: bool,
 }
 
 impl Default for MLSSegment {
@@ -497,8 +499,8 @@ impl Default for MLSSegment {
             initial_settling_time: Duration::from_millis(100),
             settling_time: Duration::from_millis(10),
             integration_time: Duration::from_millis(20),
-            max_slew_rate: 1.0,
             steps: 100,
+            lockin_run: false,
         }
     }
 }
